@@ -27,7 +27,7 @@ button:focus-visible{outline:2px solid #ffe66b;outline-offset:2px}
 <div id="start">
   <div>
     <h1>Струна из света</h1>
-    <p id="msg">Проведи пальцем через светящуюся струну — она задрожит и зазвучит, как гитара. Можно натянуть свои струны руками и закрепить их щипком. На айфоне выключи беззвучный режим, иначе не будет звука.</p>
+    <p id="msg">Проведи пальцем через светящуюся струну — она задрожит и зазвучит, как гитара. Или зажми струну щипком (большой + указательный), оттяни и отпусти. Можно натянуть свои струны руками и закрепить их щипком. На айфоне выключи беззвучный режим, иначе не будет звука.</p>
     <button id="go">Включить камеру</button>
   </div>
 </div>
@@ -59,6 +59,7 @@ let landmarker = null, lastVideoTime = -1, hands = [], lastDetect = 0;
 let mode = "play", soundOn = true, skelOn = true;
 let strings = [];              // координаты в долях экрана (0..1), чтобы не ломалось при повороте
 const prevTip = new Map();     // прошлое положение каждого кончика пальца
+const handState = new Map();   // щипок каждой руки и какую струну она держит
 let live = null, pinchSince = 0, pinchLock = false, flash = 0;
 let hintText = null, fpsT = performance.now(), fpsN = 0;
 
@@ -211,7 +212,14 @@ function loop(now){
     lastVideoTime = video.currentTime; lastDetect = now;
     try{
       const r = landmarker.detectForVideo(video, now);
-      hands = (r.landmarks || []).map(toScreen).sort((a, b) => a[0].x - b[0].x);
+      const used = new Set();
+      hands = (r.landmarks || []).map((l, i) => {
+        const pts = toScreen(l);
+        let id = (r.handedness && r.handedness[i] && r.handedness[i][0] && r.handedness[i][0].categoryName) || String(i);
+        if(used.has(id)) id += i;
+        used.add(id); pts.id = id;
+        return pts;
+      }).sort((a, b) => a[0].x - b[0].x);
       onHands(now);
     }catch(_){}
   }
@@ -224,19 +232,45 @@ function loop(now){
 function onHands(now){
   const making = mode === "make" && hands.length >= 2;
 
-  // --- щипки пальцами по струнам ---
+  // --- захват струны щипком: зажал — оттянул — отпустил ---
+  const ids = new Set(), maxPull = 0.28 * Math.min(W, H);
+  for(const h of hands){
+    ids.add(h.id);
+    let st = handState.get(h.id);
+    if(!st){ st = {pinch: false, p: null, hold: null}; handState.set(h.id, st); }
+    const ratio = dist(h[4], h[8]) / (dist(h[0], h[9]) || 1);
+    const pin = st.pinch ? ratio < 0.5 : ratio < 0.33;   // с запасом, чтобы щипок не «дребезжал»
+    const pp = lerp(h[4], h[8], 0.5);
+    st.p = st.p ? lerp(st.p, pp, 0.65) : pp;
+    if(!making){
+      if(pin && !st.pinch && !st.hold){
+        const g = nearestString(st.p, Math.max(45, Math.min(W, H) * 0.07));
+        if(g){ g.s.hold = st; g.s.holdU = g.u; st.hold = g.s; g.s.amp = 0; }
+      }
+      if(st.hold){
+        if(!pin) release(st.hold, now);
+        else if(pullOf(st.hold) > maxPull) release(st.hold, now);   // перетянул — струна сама соскочила
+      }
+    }else if(st.hold) release(st.hold, now);
+    st.pinch = pin;
+  }
+  for(const [id, st] of handState) if(!ids.has(id)){ if(st.hold) release(st.hold, now); handState.delete(id); }
+
+  // --- быстрый щипок: провести пальцем через струну ---
   const seen = new Set();
   if(!making){
-    hands.forEach((h, hi) => {
+    hands.forEach(h => {
+      const st = handState.get(h.id);
+      if(st && (st.pinch || st.hold)) return;   // рука держит струну — не бренчим ею
       for(const tip of TIPS){
-        const key = hi + ":" + tip, p = h[tip], old = prevTip.get(key);
+        const key = h.id + ":" + tip, p = h[tip], old = prevTip.get(key);
         seen.add(key);
         prevTip.set(key, {x: p.x, y: p.y});
         if(!old) continue;
         const move = Math.hypot(p.x - old.x, p.y - old.y);
         if(move < 2 || move > Math.max(W, H) * 0.5) continue; // стоит на месте или «прыжок» трекинга
         for(const s of strings){
-          if(now - s.last < 110) continue;
+          if(s.hold || now - s.last < 110) continue;
           const ax = s.ax * W, ay = s.ay * H, bx = s.bx * W, by = s.by * H;
           const u = crossAt(old.x, old.y, p.x, p.y, ax, ay, bx, by);
           if(u < 0) continue;
@@ -272,6 +306,37 @@ function onHands(now){
       }
     }
   }else{ live = null; pinchSince = 0; }
+}
+
+// ближайшая струна к точке щипка
+function nearestString(p, radius){
+  let best = null, bd = radius;
+  for(const s of strings){
+    if(s.hold) continue;
+    const ax = s.ax * W, ay = s.ay * H, bx = s.bx * W, by = s.by * H;
+    const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1;
+    const u = ((p.x - ax) * dx + (p.y - ay) * dy) / L2;
+    if(u < 0.04 || u > 0.96) continue;
+    const d = Math.hypot(p.x - (ax + dx * u), p.y - (ay + dy * u));
+    if(d < bd){ bd = d; best = {s, u}; }
+  }
+  return best;
+}
+// насколько оттянута струна (со знаком — в какую сторону)
+function sideOf(s){
+  const ax = s.ax * W, ay = s.ay * H, bx = s.bx * W, by = s.by * H, g = s.hold.p;
+  const L = Math.hypot(bx - ax, by - ay) || 1;
+  return ((g.x - ax) * -(by - ay) + (g.y - ay) * (bx - ax)) / L;
+}
+const pullOf = s => Math.abs(sideOf(s));
+function release(s, now){
+  const st = s.hold, side = sideOf(s), pull = Math.abs(side), g = st.p;
+  s.amp = Math.min(3 + pull * 0.6, 48);
+  s.ph = side >= 0 ? Math.PI / 2 : -Math.PI / 2;   // начинает дрожать с той стороны, куда оттянули
+  s.pluckU = s.holdU; s.glow = 1; s.last = now;
+  playNote(s.f, Math.min(0.25 + pull / 140, 1), g.x / W * 1.6 - 0.8);
+  burst(g.x, g.y, s.hue, 8 + Math.min(pull / 6, 22) | 0);
+  st.hold = null; s.hold = null;
 }
 
 function burst(x, y, hue, n){
@@ -315,18 +380,30 @@ function strokeString(){
   ctx.lineTo(px[N], py[N]);
   ctx.stroke();
 }
-function drawOne(ax, ay, bx, by, hue, amp, ph, glow, pu, alphaMul){
+// струна, которую держат: прямая от креплений к точке щипка, как настоящая оттянутая
+function buildHeld(ax, ay, bx, by, gx, gy, u){
+  for(let i = 0; i <= N; i++){
+    const s = i / N;
+    if(s <= u){ const k = s / u; px[i] = ax + (gx - ax) * k; py[i] = ay + (gy - ay) * k; }
+    else { const k = (s - u) / (1 - u); px[i] = gx + (bx - gx) * k; py[i] = gy + (by - gy) * k; }
+  }
+}
+function drawOne(ax, ay, bx, by, hue, amp, ph, glow, pu, alphaMul, held){
   const col = `hsl(${hue},100%,62%)`;
   const g = 0.55 + 0.45 * glow;
   ctx.strokeStyle = col;
-  if(amp > 0.4){
-    // дрожащая струна: два крайних положения полупрозрачно — выглядит как размытая вибрация
-    const d = amp * Math.sin(ph);
-    ctx.globalAlpha = 0.22 * alphaMul; ctx.lineWidth = 4;
-    buildString(ax, ay, bx, by, d, pu); strokeString();
-    buildString(ax, ay, bx, by, -d, pu); strokeString();
+  if(held){
+    buildHeld(ax, ay, bx, by, held.x, held.y, pu);
+  }else{
+    if(amp > 0.4){
+      // дрожащая струна: два крайних положения полупрозрачно — выглядит как размытая вибрация
+      const d = amp * Math.sin(ph);
+      ctx.globalAlpha = 0.22 * alphaMul; ctx.lineWidth = 4;
+      buildString(ax, ay, bx, by, d, pu); strokeString();
+      buildString(ax, ay, bx, by, -d, pu); strokeString();
+    }
+    buildString(ax, ay, bx, by, amp * Math.sin(ph) * 0.35, pu);
   }
-  buildString(ax, ay, bx, by, amp * Math.sin(ph) * 0.35, pu);
   ctx.globalAlpha = 0.12 * g * alphaMul; ctx.lineWidth = 22; strokeString();
   ctx.globalAlpha = 0.3 * g * alphaMul;  ctx.lineWidth = 9;  strokeString();
   ctx.globalAlpha = 0.85 * alphaMul;     ctx.lineWidth = 3.5; strokeString();
@@ -343,9 +420,19 @@ function draw(now){
   ctx.lineCap = "round"; ctx.lineJoin = "round";
   ctx.globalCompositeOperation = "lighter";
 
+  const maxPull = 0.28 * Math.min(W, H);
   for(const s of strings){
+    if(s.hold){
+      // натянутая: чем сильнее тянешь, тем ярче
+      const t = Math.min(pullOf(s) / maxPull, 1);
+      drawOne(s.ax * W, s.ay * H, s.bx * W, s.by * H, s.hue, 0, 0, 0.3 + 0.7 * t, s.holdU, 1, s.hold.p);
+      const g = s.hold.p;
+      ctx.globalAlpha = 0.9; ctx.strokeStyle = "#fff"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(g.x, g.y, 10 + 8 * t, 0, 6.283); ctx.stroke();
+      continue;
+    }
     s.ph += 1.3 + s.f / 220;      // чем выше нота, тем быстрее дрожит
-    s.amp *= 0.95;                // затухание
+    s.amp *= 0.955;               // затухание
     s.glow *= 0.93;
     drawOne(s.ax * W, s.ay * H, s.bx * W, s.by * H, s.hue, s.amp, s.ph, s.glow, s.pluckU || 0.5, 1);
   }
@@ -383,7 +470,7 @@ function draw(now){
     else if(strings.length >= MAX_STRINGS) setHint("Струн уже " + MAX_STRINGS + ". Убери лишние или нажми «Играть»");
     else setHint("Сожми большой и указательный на обеих руках — струна закрепится");
   }else{
-    setHint(strings.length ? (hands.length ? "" : "Покажи руку и проведи пальцем через струну") : "Струн нет — нажми «Гитара» или «Создать струну»");
+    setHint(strings.length ? (hands.length ? "" : "Проведи пальцем через струну или зажми её щипком, оттяни и отпусти") : "Струн нет — нажми «Гитара» или «Создать струну»");
   }
 }
 </script>
